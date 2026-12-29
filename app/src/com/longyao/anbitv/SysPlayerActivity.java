@@ -1415,8 +1415,9 @@ public class SysPlayerActivity extends Activity {
                     + " 原生候选 n=" + raw.size());
             for (androidx.media3.exoplayer.mediacodec.MediaCodecInfo ci : raw) {
                 boolean ok = false, func = false;
-                try { ok = ci.isFormatSupported(this, f); } catch (Throwable ignored) { }
-                try { func = ci.isFormatFunctionallySupported(this, f); } catch (Throwable ignored) { }
+                // 官方 media3 的 MediaCodecInfo 只有单参数版本，这里按官方签名调用（结果只用于日志）
+                try { ok = ci.isFormatSupported(f); } catch (Throwable ignored) { }
+                try { func = ci.isFormatFunctionallySupported(f); } catch (Throwable ignored) { }
                 sb.append(" | ").append(ci.name).append(" mime=").append(ci.codecMimeType)
                         .append(" hw=").append(ci.hardwareAccelerated)
                         .append(" pl=").append(ci.getProfileLevels().length)

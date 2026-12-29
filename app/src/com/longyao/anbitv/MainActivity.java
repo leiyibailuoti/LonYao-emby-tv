@@ -4332,11 +4332,15 @@ public class MainActivity extends Activity {
     private int itemsTotal;
     /** 服务器排序的分批续拉状态（跟官方 TV 一样：滚到底才要下一批，不后台整库补齐） */
     private boolean pageDone = true, pageLoading, pageTotalKnown = true;
+    /** 续页失败次数：网络抖一次不能就把整库判成「到头了」 */
+    private int pageFail;
     private int loadGen;
     private String pageParent, pageTypes;
     private int pageSort;
     private long lastScrollTick;
     private static final int PAGE = 140;
+    /** 焦点走到「已载入」末尾前多少张就提前要下一批（远大于一屏，翻页不用等） */
+    private static final int NEXT_PAGE_AT = 90;
 
     /** 服务器能直接排的写 SortBy；排不了的写 null，整表拉回本地排 */
     private static final String[] SORT_SERVER = {
@@ -4504,6 +4508,7 @@ public class MainActivity extends Activity {
         final int gen = ++loadGen;       // 换库/换排序的代际号：晚到的旧请求直接丢掉
         pageDone = true;                 // 换库/换排序时先关掉上一轮的分批续拉
         pageLoading = false;
+        pageFail = 0;
         if (gridRef != null) {
             // 用这个库自己记住的比例 / 大小（文件夹卡自身固定 16:9，由 FlowGrid 内部处理）
             gridRef.configure(store.heightDpFor(thumbScope()), 0);
@@ -4641,6 +4646,9 @@ public class MainActivity extends Activity {
     /** 照片墙：把这个媒体库里的全部图片拉回来铺成网格 */
     private void loadPhotos() {
         if (session == null || libId == null) return;
+        // 照片墙整库一次拉完，不走视频那套分批续拉
+        pageDone = true;
+        pageParent = null;
         busy = true;
         if (gridRef != null) {
             gridRef.configure(store.heightDpFor(thumbScope()), 0);
@@ -5017,11 +5025,14 @@ public class MainActivity extends Activity {
     /** 服务器排序续页：从已加载的位置按 300 条一批往下拉，追加到列表尾部 */
     private void loadMoreServerPage() {
         if (pageDone || pageLoading || session == null || itemsAll == null) return;
+        if (photoWall) return;                                        // 照片墙有自己的整库拉取
+        if (pageParent == null || pageParent.isEmpty()) return;      // 不是从「媒体库列表」进来的（比如某部剧的集列表），不续
         if (libId == null || store.libSort(libId) == 15) return;     // 随机档走自己的去重逻辑
         if (pageTotalKnown && itemsTotal > 0 && itemsAll.size() >= itemsTotal) { pageDone = true; return; }
         pageLoading = true;
         final int start = itemsAll.size();
         final int sortNow = pageSort;
+        final int gen = loadGen;
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
@@ -5033,6 +5044,9 @@ public class MainActivity extends Activity {
                     runOnUiThread(new Runnable() {
                         @Override public void run() {
                             pageLoading = false;
+                            if (gen != loadGen) return;        // 已经换库/换排序，这批结果作废
+                            pageFail = 0;
+                            if (statusRef != null) statusRef.setVisibility(View.GONE);   // 收掉「正在重试载入…」
                             if (tot > 0) { itemsTotal = tot; pageTotalKnown = true; }
                             if (add.isEmpty()) { pageDone = true; updateCount(); return; }
                             itemsAll.addAll(add);
@@ -5043,9 +5057,17 @@ public class MainActivity extends Activity {
                             loadVisibleNow();
                         }
                     });
-                } catch (Throwable ignored) {
+                } catch (final Throwable t) {
                     runOnUiThread(new Runnable() {
-                        @Override public void run() { pageLoading = false; pageDone = true; }
+                        @Override public void run() {
+                            pageLoading = false;
+                            // 网络抖一次别就把整库判成「到头了」：连续三次失败才放弃
+                            if (++pageFail >= 3) pageDone = true;
+                            if (statusRef != null && pageFail < 3) {
+                                statusRef.setVisibility(View.VISIBLE);
+                                statusRef.setText(L.t("正在重试载入…"));
+                            }
+                        }
                     });
                 }
             }
@@ -5072,6 +5094,14 @@ public class MainActivity extends Activity {
         int top = gridScroll.getScrollY() - gridRef.getTop();
         gridRef.ensureVirtual(top, top + gridScroll.getHeight());
         if (itemsShown >= itemsAll.size()) prefetchMoreIfRandom();
+        // 兜底：不靠焦点路径，可视区滚到「已载入部分」的末尾附近就提前要下一页。
+        // 大库里翻得很快，等到焦点真的落在最后一张再要，屏幕上就会出现一段空档。
+        if (!pageDone && !pageLoading) {
+            int lastBottom = gridRef.bottomOf(itemsAll.size() - 1);
+            if (lastBottom > 0 && lastBottom - (top + gridScroll.getHeight()) < U.dp(this, 1200)) {
+                loadMoreServerPage();
+            }
+        }
     }
 
     /** 随机档续批：同一批里重复的丢掉，只把没见过的追加进列表 */
@@ -5307,6 +5337,9 @@ public class MainActivity extends Activity {
     /** 拉这部剧的全部集数铺成网格 */
     private void loadShowEpisodes() {
         if (session == null || currentShow == null) return;
+        // 集列表是整部剧一次拉完的，不走媒体库那套分批续拉（留着旧状态会把库里的条目拼进来）
+        pageDone = true;
+        pageParent = null;
         busy = true;
         if (gridRef != null) {
             gridRef.configure(store.heightDpFor(thumbScope()), 0);
@@ -6069,14 +6102,22 @@ public class MainActivity extends Activity {
         card.setOnFocusChangeListener(new View.OnFocusChangeListener() {
             @Override public void onFocusChange(final View v, boolean has) {
                 if (!has) return;
-                // 照官方 Emby 的做法：焦点一进到最后十来张，就提前把下一段要回来
+                // 照官方 Emby 的做法：焦点一进到最后一段，就提前把下一批要回来
                 // （官方是 loadMoreItemsIfNeeded(index)，index >= itemsLoaded-15 就 RetrieveNext）
-                final int idx = (gridRef == null) ? -1 : gridRef.indexOfChild(v);
+                // 注意：窗口化网格里 indexOfChild 只是「当前窗口内第几个」，不是条目绝对下标。
+                // 拿它跟 itemsShown-15 比永远不成立，续拉就一次也不会触发（翻到首批末尾就断），
+                // 必须用卡的 vIndex（整张表里的绝对下标）。
+                final int idx = (v instanceof Card) ? ((Card) v).vIndex
+                        : (gridRef == null ? -1 : gridRef.indexOfChild(v));
                 if (idx >= 0 && itemsAll != null) {
                     if (itemsShown < itemsAll.size()) {
-                        if (idx >= itemsShown - 15) addNextPage();
-                    } else {
-                        prefetchMoreIfRandom();
+                        if (idx >= itemsShown - NEXT_PAGE_AT) addNextPage();
+                    } else if (idx >= itemsAll.size() - NEXT_PAGE_AT) {
+                        // 已载入的这一批快翻完了，提前续下一批。
+                        // 注意：这里以前只调 prefetchMoreIfRandom()，而 itemsShown 在虚拟网格里恒等于
+                        // itemsAll.size()，所以普通（服务器）排序根本走不到续拉，翻到首批末尾就断。
+                        prefetchMoreIfRandom();   // 随机档：只挑没见过的
+                        loadMoreServerPage();     // 服务器排序档：接着按 300 条往下拉
                     }
                 }
                 // 延后一拍：让焦点缩放动画先起步，再开始滚动，避免两段动画互相抢帧

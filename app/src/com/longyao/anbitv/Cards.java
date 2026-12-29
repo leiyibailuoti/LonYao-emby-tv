@@ -810,6 +810,12 @@ class FlowGrid extends ViewGroup {
 
     public int virtualCount() { return vcount; }
 
+    /** 第 idx 条的底边 y（网格内部坐标）；越界或几何还没算出来时返回 0 */
+    public int bottomOf(int idx) {
+        if (vT == null || vH == null || idx < 0 || idx >= vcount) return 0;
+        return vT[idx] + vH[idx];
+    }
+
     /** 图解码完发现真实比例和占位不同：自适应档按真实比例改这一条（偏差不到 3% 就不动，免得抖动） */
     public void onImageAspect(int idx, float a) {
         if (ratioMode != 0 || vAsp == null || idx < 0 || idx >= vcount) return;
